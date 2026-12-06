@@ -20,6 +20,7 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
+video = ["av>=15,<17", "pillow>=11,<13"]
 dev = [
     "httpx2>=2.0,<3.0",
     "pytest==9.2.0",

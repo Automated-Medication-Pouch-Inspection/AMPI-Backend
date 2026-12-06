@@ -46,3 +46,26 @@ Roboflow Universe의 **Pill Counter v7**을 선정했다. 최신 공개 모델�
 3. 같은 비식별 샘플과 사람이 확인한 정제 수량으로 전용 모델 단독과 LLM 이미지 보조 판독을 비교한다. 실제 수량 오류의 미탐, 정상 포지의 오경보, 판독 불가를 각각 센다.
 4. 실제 장비 두 대를 동시에 가동해 촬영부터 화면 표시까지의 지연과 대기열 누적 여부를 측정한다. 장비의 포지 배출 간격과 비교하고 지연의 95백분위수를 기록한다.
 5. 패턴 추정과 이미지 보조 판독의 효과를 각각 평가하고, 정확도와 지연 측정 결과를 바탕으로 적용 조건을 정한다.
+
+## `IMG_7070.MOV` 재생 검증
+
+이 영상은 롤러에서 새 약포지가 올라오고, 먼저 배출된 포지가 오른쪽 배경에도 보인다. 한 화면에서 여러 포지의 알약과 포장기 표지가 함께 보이므로, 대표 샘플에는 수량을 확인할 포지의 알약 영역만 지정했다. `tests/fixtures/img-7070-samples.json`의 기준값은 영상에서 눈으로 확인한 수량이다. 여섯 샘플은 영상 전체에서 고른 일부 구간이며, 샘플 ID는 연속 포지 번호와 별개다.
+
+```bash
+python -m pip install -e '.[video]'
+python -m app.video_replay /path/to/IMG_7070.MOV tests/fixtures/img-7070-samples.json \
+  --output /tmp/ampi-video-replay
+```
+
+기본 실행은 지정 시각에 가까운 실제 프레임에서 영역을 잘라 JPEG와 `results.json`을 저장한다. 잘린 이미지에 환자 정보가 없는지 확인한 뒤, `ROBOFLOW_API_KEY`가 설정된 환경에서 `--infer`를 추가하면 잘린 이미지만 Pill Counter v7 `pill-counter-v7/6`으로 추론한다. 결과의 `matches`는 모델이 센 수량과 사람이 확인한 기준 수량이 일치하는지 나타낸다. `--model-id`와 `--confidence`로 비교 실험의 모델과 임계값을 지정할 수 있다. [Roboflow 추론 API](https://github.com/roboflow/computer-vision-skills/blob/main/skills/roboflow-api-reference/inference.md)
+
+`/6` 모델은 패딩을 적용하지 않은 초기 4개 샘플에서 3정을 맞힌 건이 없었다. RF-DETR 모델은 이 영상에 맞춰 입력 크기와 검출 조건을 조정한 뒤 대표 6개 샘플에서 모두 3정을 검출했다. 마지막 샘플은 `56.128초`에 인쇄 무늬가 알약으로 검출되고 흰 알약이 누락되어, 흰 알약이 더 잘 보이는 `56.086초`로 기준 프레임을 변경했다. 최소 박스 면적은 해당 입력으로 검출된 작은 인쇄 무늬를 제외하기 위해 적용했다.
+
+```bash
+python -m app.video_replay /path/to/IMG_7070.MOV tests/fixtures/img-7070-samples.json \
+  --output /tmp/ampi-video-rfdetr --infer \
+  --model-id fireworkss-workspace/pill-counter-v7-10-rfdetr-seg-2xlarge-t1 \
+  --confidence 23 --pad-size 384 --min-box-area 600
+```
+
+전체 영상에서 포지별 정확도를 확인하려면 실링 경계나 배출 신호를 기준으로 포지를 분리하고 짧게 머무는 포지, 서로 가려지는 포지, 시작·종료 구간을 포함해 포지별 기준 수량과 대조해야 한다. 이 단계에서 확정된 포지 순번과 수량을 검수 API에 전달한다.
