@@ -2,7 +2,7 @@ from pathlib import Path
 from typing import Literal
 from urllib.parse import urlsplit
 
-from pydantic import Field, field_validator
+from pydantic import Field, SecretStr, field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
@@ -21,6 +21,9 @@ class Settings(BaseSettings):
     app_name: str = Field(default="MEDILUX API", min_length=1)
     environment: Literal["development", "test", "production"] = "development"
     docs_enabled: bool = True
+    database_url: SecretStr | None = None
+    database_migration_url: SecretStr | None = None
+    session_ttl_seconds: int = Field(default=8 * 60 * 60, ge=60, le=7 * 24 * 60 * 60)
     cors_origins: list[str] = Field(
         default_factory=lambda: [
             "http://localhost:3000",
