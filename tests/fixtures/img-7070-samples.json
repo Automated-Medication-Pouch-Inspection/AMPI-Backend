@@ -1,0 +1,12 @@
+{
+  "width": 1920,
+  "height": 1080,
+  "samples": [
+    {"id": "sample-01", "at_seconds": 16.692, "crop": [940, 430, 1135, 655], "visible_count": 3},
+    {"id": "sample-02", "at_seconds": 25.795, "crop": [950, 342, 1195, 655], "visible_count": 3},
+    {"id": "sample-03", "at_seconds": 31.865, "crop": [950, 401, 1250, 635], "visible_count": 3},
+    {"id": "sample-04", "at_seconds": 43.990, "crop": [1095, 624, 1328, 835], "visible_count": 3},
+    {"id": "sample-05", "at_seconds": 50.058, "crop": [1050, 471, 1277, 695], "visible_count": 3},
+    {"id": "sample-06", "at_seconds": 56.086, "crop": [1040, 390, 1278, 650], "visible_count": 3}
+  ]
+}
