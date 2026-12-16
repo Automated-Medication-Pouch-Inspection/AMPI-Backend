@@ -44,6 +44,7 @@ class ReceivePouchRequest(BaseModel):
             "examples": [
                 {"sequence_number": 1, "detected_count": 3},
                 {"sequence_number": 2, "detected_count": 0},
+                {"sequence_number": 3, "detected_count": None},
             ]
         }
     )

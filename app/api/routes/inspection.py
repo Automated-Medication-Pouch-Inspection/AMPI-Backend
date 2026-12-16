@@ -6,7 +6,9 @@ from sqlalchemy import select, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
+from app.api.responses import PHARMACY_ACCESS_ERRORS
 from app.core.auth import CurrentSession, PharmacyAccess
+from app.core.inspection_feed import PouchEventType, append_feed, lock_feed
 from app.core.patterns import PATTERN_WINDOW_SIZE, expected_count, learn_pattern
 from app.db.connection import Db
 from app.db.models import Device, InspectionSession, Pouch, PouchStatus, utcnow
@@ -18,7 +20,9 @@ from app.schemas.inspection import (
     StartInspectionRequest,
 )
 
-router = APIRouter(prefix="/pharmacies/{pharmacy_id}", tags=["inspection"])
+router = APIRouter(
+    prefix="/pharmacies/{pharmacy_id}", tags=["inspection"], responses=PHARMACY_ACCESS_ERRORS
+)
 PageSize = Annotated[int, Query(ge=1, le=100)]
 PageOffset = Annotated[int, Query(ge=0)]
 
@@ -37,14 +41,18 @@ def find_session(
     return inspection
 
 
-def mark_closed(db: Session, inspection: InspectionSession) -> None:
+def mark_closed(db: Session, inspection: InspectionSession) -> list[Pouch]:
     inspection.ended_at = utcnow()
-    if inspection.pattern is None:
-        db.execute(
+    if inspection.pattern is not None:
+        return []
+    return list(
+        db.scalars(
             update(Pouch)
             .where(Pouch.session_id == inspection.id, Pouch.status == PouchStatus.LEARNING)
             .values(status=PouchStatus.PATTERN_UNCONFIRMED)
+            .returning(Pouch)
         )
+    )
 
 
 def classify_pouch(pouch: Pouch, pattern: list[int] | None) -> None:
@@ -59,7 +67,12 @@ def classify_pouch(pouch: Pouch, pattern: list[int] | None) -> None:
         pouch.status = PouchStatus.ANOMALY
 
 
-@router.get("/devices", response_model=list[DeviceResponse])
+@router.get(
+    "/devices",
+    response_model=list[DeviceResponse],
+    summary="등록 장비 목록",
+    description="선택 약국의 장비 ID와 이름을 반환합니다. 현재 검수 세션은 스냅샷에서 조회합니다.",
+)
 def list_devices(access: PharmacyAccess, db: Db) -> list[Device]:
     return list(
         db.scalars(
@@ -69,7 +82,19 @@ def list_devices(access: PharmacyAccess, db: Db) -> list[Device]:
 
 
 @router.post(
-    "/devices/{device_id}/inspection-sessions", response_model=InspectionResponse, status_code=201
+    "/devices/{device_id}/inspection-sessions",
+    response_model=InspectionResponse,
+    status_code=201,
+    summary="장비의 새 검수 세션 시작",
+    description=(
+        "브라우저나 장비가 새 session_id(UUID)를 보내 검수 세션을 시작합니다. "
+        "같은 장비의 기존 활성 세션은 종료됩니다. "
+        "같은 장비·세션 ID를 재요청하면 기존 세션을 반환합니다."
+    ),
+    responses={
+        200: {"model": InspectionResponse, "description": "이미 시작한 동일 세션"},
+        409: {"description": "세션 ID가 이미 쓰였거나 검수 세션이 충돌했습니다."},
+    },
 )
 def start_inspection(
     device_id: UUID,
@@ -79,6 +104,7 @@ def start_inspection(
     response: Response,
     db: Db,
 ) -> InspectionSession:
+    pharmacy = lock_feed(db, access.pharmacy_id)
     device = db.scalar(
         select(Device)
         .where(Device.id == device_id, Device.pharmacy_id == access.pharmacy_id)
@@ -99,14 +125,20 @@ def start_inspection(
         .where(InspectionSession.device_id == device.id, InspectionSession.ended_at.is_(None))
         .with_for_update()
     )
+    updated = mark_closed(db, active) if active is not None else []
     if active is not None:
-        mark_closed(db, active)
         db.flush()
     inspection = InspectionSession(
         id=body.session_id, device_id=device.id, started_by=authentication.account.id
     )
     db.add(inspection)
     try:
+        append_feed(
+            db,
+            pharmacy,
+            changes=[("inspection.updated", pouch) for pouch in updated],
+            sessions=[active, inspection] if active is not None else [inspection],
+        )
         db.commit()
     except IntegrityError as error:
         db.rollback()
@@ -145,19 +177,39 @@ def list_inspections(
 
 @router.post("/inspection-sessions/{session_id}/close", response_model=InspectionResponse)
 def close_inspection(session_id: UUID, access: PharmacyAccess, db: Db) -> InspectionSession:
+    pharmacy = lock_feed(db, access.pharmacy_id)
     inspection = find_session(db, access.pharmacy_id, session_id, lock=True)
     if inspection.ended_at is None:
-        mark_closed(db, inspection)
+        updated = mark_closed(db, inspection)
+        append_feed(
+            db,
+            pharmacy,
+            changes=[("inspection.updated", pouch) for pouch in updated],
+            sessions=[inspection],
+        )
         db.commit()
     return inspection
 
 
 @router.post(
-    "/inspection-sessions/{session_id}/pouches", response_model=PouchResponse, status_code=201
+    "/inspection-sessions/{session_id}/pouches",
+    response_model=PouchResponse,
+    status_code=201,
+    summary="영상 또는 장비의 포지 검출 결과 등록",
+    description=(
+        "포지 실제 순번과 검출 수량을 기록합니다. 수량을 판독할 수 없으면 null을 보냅니다. "
+        "같은 세션에 동일 순번과 수량을 다시 보내면 기존 포지를 반환합니다."
+    ),
+    responses={
+        200: {"model": PouchResponse, "description": "동일한 포지 결과가 이미 등록됨"},
+        404: {"description": "검수 세션을 찾을 수 없음"},
+        409: {"description": "동일 순번의 수량이 다르거나 검수 세션이 닫힘"},
+    },
 )
 def receive_pouch(
     session_id: UUID, body: ReceivePouchRequest, access: PharmacyAccess, response: Response, db: Db
 ) -> Pouch:
+    pharmacy = lock_feed(db, access.pharmacy_id)
     inspection = find_session(db, access.pharmacy_id, session_id, lock=True)
     existing = db.scalar(
         select(Pouch).where(
@@ -179,6 +231,8 @@ def receive_pouch(
     )
     classify_pouch(pouch, inspection.pattern)
     db.add(pouch)
+    changes: list[tuple[PouchEventType, Pouch]] = [("inspection.created", pouch)]
+    sessions = []
 
     if inspection.pattern is None:
         observations = db.execute(
@@ -191,9 +245,16 @@ def receive_pouch(
         pattern = learn_pattern(window)
         if pattern is not None:
             inspection.pattern = pattern
-            for recorded in db.scalars(select(Pouch).where(Pouch.session_id == session_id)):
+            inspection.pattern_confirmed_at = utcnow()
+            sessions.append(inspection)
+            for recorded in db.scalars(
+                select(Pouch).where(Pouch.session_id == session_id).order_by(Pouch.sequence_number)
+            ):
                 classify_pouch(recorded, pattern)
+                if recorded.id != pouch.id:
+                    changes.append(("inspection.updated", recorded))
 
+    append_feed(db, pharmacy, changes=changes, sessions=sessions)
     db.commit()
     return pouch
 

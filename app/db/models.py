@@ -4,6 +4,7 @@ from uuid import UUID, uuid4
 
 from sqlalchemy import (
     JSON,
+    BigInteger,
     CheckConstraint,
     DateTime,
     ForeignKey,
@@ -42,6 +43,15 @@ class ReviewDecision(StrEnum):
     UNVERIFIABLE = "unverifiable"
 
 
+class PouchErrorType(StrEnum):
+    MISSING = "missing"
+    EXTRA = "extra"
+    WRONG_DRUG = "wrong-drug"
+    FOREIGN = "foreign"
+    PACKAGING = "packaging"
+    OTHER = "other"
+
+
 class Account(Base):
     __tablename__ = "accounts"
 
@@ -57,6 +67,17 @@ class Pharmacy(Base):
 
     id: Mapped[UUID] = mapped_column(primary_key=True, default=uuid4)
     name: Mapped[str] = mapped_column(String(120))
+    inspection_seq: Mapped[int] = mapped_column(BigInteger, server_default=text("0"))
+
+
+class InspectionFeedEvent(Base):
+    __tablename__ = "inspection_feed_events"
+
+    pharmacy_id: Mapped[UUID] = mapped_column(
+        ForeignKey("pharmacies.id", ondelete="CASCADE"), primary_key=True
+    )
+    seq: Mapped[int] = mapped_column(BigInteger, primary_key=True)
+    payload: Mapped[dict] = mapped_column(JSON)
 
 
 class Membership(Base):
@@ -109,6 +130,7 @@ class InspectionSession(Base):
     started_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
     ended_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     pattern: Mapped[list[int] | None] = mapped_column(JSON(none_as_null=True))
+    pattern_confirmed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
 
 
 class Pouch(Base):
@@ -139,6 +161,9 @@ class PouchReview(Base):
     __tablename__ = "pouch_reviews"
     __table_args__ = (
         Index("ix_pouch_reviews_history", "pouch_id", "created_at", "id"),
+        UniqueConstraint(
+            "pouch_id", "reviewer_id", "idempotency_key", name="uq_pouch_review_request"
+        ),
         CheckConstraint(
             "decision IN ('confirmed_error', 'false_alarm', 'unverifiable')",
             name="ck_pouch_review_decision",
@@ -155,4 +180,7 @@ class PouchReview(Base):
     decision: Mapped[str] = mapped_column(String(24))
     action_completed: Mapped[bool] = mapped_column(default=False)
     note: Mapped[str | None] = mapped_column(String(1000))
+    error_type: Mapped[str | None] = mapped_column(String(24))
+    idempotency_key: Mapped[str | None] = mapped_column(String(128))
+    request_version: Mapped[int | None]
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)

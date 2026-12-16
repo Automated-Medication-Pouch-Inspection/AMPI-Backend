@@ -1,7 +1,9 @@
 from collections.abc import Iterator
-from datetime import timedelta
+from concurrent.futures import ThreadPoolExecutor
+from datetime import UTC, datetime, timedelta
 from os import environ
-from uuid import uuid4
+from threading import Event
+from uuid import UUID, uuid4
 
 import pytest
 from fastapi.testclient import TestClient
@@ -11,11 +13,23 @@ from sqlalchemy.engine import Engine
 from sqlalchemy.orm import sessionmaker
 from sqlalchemy.pool import StaticPool
 
+from app.api.routes import inspection as inspection_routes
+from app.api.routes import inspection_workflow
 from app.core.auth import SESSION_COOKIE, digest_token, password_hasher
 from app.core.config import Settings
 from app.core.patterns import learn_pattern
 from app.db.connection import postgres_url
-from app.db.models import Account, Base, Device, LoginSession, Membership, Pharmacy, Role, utcnow
+from app.db.models import (
+    Account,
+    Base,
+    Device,
+    LoginSession,
+    Membership,
+    Pharmacy,
+    Pouch,
+    Role,
+    utcnow,
+)
 from app.main import create_app
 
 PASSWORD = "pharmacy-test-only-passphrase"
@@ -352,6 +366,8 @@ def test_short_session_remains_unconfirmed_and_zero_is_readable(pharmacy_api):
             ).status_code
             == 201
         )
+    feed = f"{base}/inspection-feed"
+    before_close = client.get(f"{feed}/snapshot", headers=headers).json()
     closed = client.post(f"{session}/close", headers=headers).json()
     assert closed["pattern_status"] == "unconfirmed"
     recorded = client.get(pouches, headers=headers).json()
@@ -359,6 +375,13 @@ def test_short_session_remains_unconfirmed_and_zero_is_readable(pharmacy_api):
         (0, "pattern_unconfirmed"),
         (None, "unreadable"),
     ]
+    closing_events = client.get(
+        f"{feed}/events", headers=headers, params={"afterSeq": before_close["lastSeq"]}
+    ).json()["events"]
+    assert [event["type"] for event in closing_events] == ["inspection.updated", "session.status"]
+    assert closing_events[0]["inspection"]["status"] == "pattern_unconfirmed"
+    assert closing_events[1]["status"] == "waiting-capture"
+    assert closing_events[1]["unconfirmedCount"] == 2
     assert (
         client.post(
             pouches,
@@ -370,3 +393,373 @@ def test_short_session_remains_unconfirmed_and_zero_is_readable(pharmacy_api):
         ).status_code
         == 409
     )
+
+
+def test_inspection_feed_resumes_pattern_updates_and_reviews_without_duplicates(pharmacy_api):
+    client, pharmacy, device, other_pharmacy, _ = pharmacy_api
+    headers = login(client)
+    base = f"/api/v1/pharmacies/{pharmacy.id}"
+    feed = f"{base}/inspection-feed"
+    session_id = str(uuid4())
+    start = f"{base}/devices/{device.id}/inspection-sessions"
+    pouches = f"{base}/inspection-sessions/{session_id}/pouches"
+    assert client.get(f"{feed}/snapshot").status_code == 401
+    assert (
+        client.get(
+            f"/api/v1/pharmacies/{other_pharmacy.id}/inspection-feed/events", headers=headers
+        ).status_code
+        == 404
+    )
+    empty = client.get(f"{feed}/snapshot", headers=headers)
+    assert empty.headers["cache-control"] == "no-store"
+    assert empty.json() == {
+        "lastSeq": 0,
+        "devices": [{"id": str(device.id), "name": device.name, "session": None}],
+        "inspections": [],
+        "unconfirmedCount": 0,
+    }
+    assert client.post(start, headers=headers, json={"session_id": session_id}).status_code == 201
+
+    def capture(number, count, *, status_code=201):
+        result = client.post(
+            pouches,
+            headers=headers,
+            json={"sequence_number": number, "detected_count": count},
+        )
+        assert result.status_code == status_code
+        return result.json()
+
+    for number in range(1, 5):
+        capture(number, 3)
+    before = client.get(f"{feed}/snapshot", headers=headers).json()
+    assert before["lastSeq"] == 5
+    assert before["devices"][0]["session"]["status"] == "pattern-missing"
+    first = before["inspections"][-1]
+    assert first["sequenceNo"] == "#0001"
+    assert (first["status"], first["aiResult"], first["expectedCount"]) == ("learning", None, None)
+    assert first["capturedAt"].endswith("Z")
+
+    capture(5, 3)
+    anomaly = capture(6, 2)
+    capture(7, None)
+    capture(7, None, status_code=200)
+    review_url = f"{base}/pouches/{anomaly['id']}/reviews"
+    for decision in ("confirmed_error", "false_alarm"):
+        assert (
+            client.post(review_url, headers=headers, json={"decision": decision}).status_code == 201
+        )
+
+    pending_events = []
+    cursor = before["lastSeq"]
+    for _ in range(5):
+        page = client.get(
+            f"{feed}/events", headers=headers, params={"afterSeq": cursor, "limit": 2}
+        ).json()
+        pending_events.extend(page["events"])
+        cursor = page["nextSeq"]
+        if not page["hasMore"]:
+            break
+    assert [event["seq"] for event in pending_events] == list(range(6, 16))
+    updates = [
+        event["inspection"] for event in pending_events if event["type"] == "inspection.updated"
+    ]
+    assert [item["sequenceNumber"] for item in updates] == [1, 2, 3, 4]
+    assert all((item["aiResult"], item["expectedCount"]) == ("match", 3) for item in updates)
+    unreadable = next(
+        event["inspection"]
+        for event in pending_events
+        if event["type"] == "inspection.created" and event["inspection"]["sequenceNumber"] == 7
+    )
+    assert (unreadable["detectedCount"], unreadable["aiResult"]) == (None, "unreadable")
+    assert unreadable["image"] == {"url": None, "maskingStatus": "unknown"}
+    judged = [
+        event["inspection"] for event in pending_events if event["type"] == "inspection.judged"
+    ]
+    assert [item["version"] for item in judged] == [1, 2]
+    assert judged[-1]["judgment"]["decision"] == "false-positive"
+    assert judged[-1]["judgment"]["judgedBy"] == "Test Manager"
+    assert judged[-1]["judgmentHistory"][0]["decision"] == "error"
+    after = client.get(f"{feed}/snapshot", headers=headers).json()
+    assert after["lastSeq"] == cursor
+    assert after["unconfirmedCount"] == pending_events[-1]["unconfirmedCount"] == 1
+    assert after["devices"][0]["session"]["pattern"] == [3]
+    assert client.get(f"{feed}/events", headers=headers, params={"afterSeq": cursor}).json() == {
+        "events": [],
+        "nextSeq": cursor,
+        "hasMore": False,
+    }
+    assert (
+        client.get(f"{feed}/events", headers=headers, params={"afterSeq": cursor + 1}).status_code
+        == 409
+    )
+
+
+def test_browser_judgment_retries_conflicts_and_preserves_history(pharmacy_api):
+    client, pharmacy, device, other_pharmacy, _ = pharmacy_api
+    headers = login(client)
+    base = f"/api/v1/pharmacies/{pharmacy.id}"
+    session_id = str(uuid4())
+    assert (
+        client.post(
+            f"{base}/devices/{device.id}/inspection-sessions",
+            json={"session_id": session_id},
+            headers=headers,
+        ).status_code
+        == 201
+    )
+    ids = []
+    for number, count in enumerate((3, 3, 3, 3, 3, 2, None), start=1):
+        capture = client.post(
+            f"{base}/inspection-sessions/{session_id}/pouches",
+            headers=headers,
+            json={"sequence_number": number, "detected_count": count},
+        )
+        assert capture.status_code == 201
+        ids.append(capture.json()["id"])
+    detail_path = f"{base}/inspections/{ids[5]}"
+    judgment_path = f"{detail_path}/judgment"
+    assert client.get(detail_path).status_code == 401
+    assert (
+        client.get(
+            f"/api/v1/pharmacies/{other_pharmacy.id}/inspections/{ids[5]}", headers=headers
+        ).status_code
+        == 404
+    )
+    detail = client.get(detail_path, headers=headers).json()
+    assert (detail["prevId"], detail["nextId"], detail["version"]) == (ids[4], ids[6], 0)
+    request = {
+        "decision": "error",
+        "errorType": "missing",
+        "actionDone": True,
+        "memo": "  수량 재확인  ",
+        "version": 0,
+        "idempotencyKey": "first",
+    }
+    assert (
+        client.post(judgment_path, headers=headers, json={**request, "errorType": None}).status_code
+        == 422
+    )
+    assert (
+        client.post(
+            judgment_path, headers=headers, json={**request, "decision": "false-positive"}
+        ).status_code
+        == 422
+    )
+    assert (
+        client.post(
+            f"{base}/inspections/{ids[4]}/judgment", headers=headers, json=request
+        ).status_code
+        == 422
+    )
+
+    snapshot_path = f"{base}/inspection-feed/snapshot"
+    before = client.get(snapshot_path, headers=headers).json()
+    saved = client.post(judgment_path, headers=headers, json=request)
+    assert saved.status_code == 200, saved.text
+    result = saved.json()
+    assert result["unconfirmedCount"] == 1
+    inspection = result["inspection"]
+    original = inspection["judgment"]
+    assert inspection["version"] == 1 and inspection["judgmentHistory"] == []
+    assert original["errorType"] == "missing" and original["memo"] == "수량 재확인"
+    assert original["judgedBy"] == "Test Manager"
+    assert original["actionDoneAt"] == original["judgedAt"]
+    assert client.post(judgment_path, headers=headers, json=request).json() == result
+    assert client.get(snapshot_path, headers=headers).json()["lastSeq"] == before["lastSeq"] + 1
+
+    changed = {"decision": "false-positive", "version": 0, "idempotencyKey": "second"}
+    stale = client.post(judgment_path, headers=headers, json=changed)
+    assert stale.status_code == 409 and stale.json() == {"current": inspection}
+    reused = client.post(judgment_path, headers=headers, json={**request, "memo": "different"})
+    assert (
+        reused.status_code == 409 and reused.json()["detail"] == "judgment_idempotency_key_reused"
+    )
+    revised = client.post(judgment_path, headers=headers, json={**changed, "version": 1}).json()
+    assert revised["inspection"]["version"] == 2
+    assert revised["inspection"]["judgmentHistory"] == [original]
+    assert revised["inspection"]["judgment"]["errorType"] is None
+    assert revised["inspection"]["judgment"]["actionDoneAt"] is None
+    assert client.post(judgment_path, headers=headers, json=request).json() == revised
+    events = client.get(
+        f"{base}/inspection-feed/events", headers=headers, params={"afterSeq": before["lastSeq"]}
+    ).json()["events"]
+    assert [event["inspection"]["version"] for event in events] == [1, 2]
+    assert all(event["type"] == "inspection.judged" for event in events)
+
+
+def test_browser_inspection_history_filters_by_korean_day_and_latest_judgment(
+    pharmacy_api, test_engine, monkeypatch
+):
+    client, pharmacy, device, _, other_device = pharmacy_api
+    headers = login(client)
+    base = f"/api/v1/pharmacies/{pharmacy.id}"
+    path = f"{base}/inspections"
+    session_id = str(uuid4())
+    assert (
+        client.post(
+            f"{base}/devices/{device.id}/inspection-sessions",
+            headers=headers,
+            json={"session_id": session_id},
+        ).status_code
+        == 201
+    )
+    ids = []
+    for number, count in enumerate((None, None, None), start=1):
+        capture = client.post(
+            f"{base}/inspection-sessions/{session_id}/pouches",
+            headers=headers,
+            json={"sequence_number": number, "detected_count": count},
+        )
+        assert capture.status_code == 201
+        ids.append(capture.json()["id"])
+    midnight = datetime(2026, 12, 13, 15, tzinfo=UTC)
+    monkeypatch.setattr(inspection_workflow, "utcnow", lambda: midnight + timedelta(hours=1))
+    with sessionmaker(test_engine)() as db:
+        for pouch_id, offset in zip(ids, (-1, 0, 1), strict=True):
+            db.get(Pouch, UUID(pouch_id)).received_at = midnight + timedelta(seconds=offset)
+        db.commit()
+
+    today = client.get(path, headers=headers).json()
+    assert today["range"] == {"from": "2026-12-14", "to": "2026-12-14"}
+    assert [item["id"] for item in today["items"]] == [ids[2], ids[1]]
+    detail = client.get(f"{path}/{ids[1]}", headers=headers).json()
+    assert (detail["prevId"], detail["nextId"]) == (None, ids[2])
+    yesterday = client.get(path, headers=headers, params={"period": "yesterday"}).json()
+    assert yesterday["range"] == {"from": "2026-12-13", "to": "2026-12-13"}
+    assert [item["id"] for item in yesterday["items"]] == [ids[0]]
+    week = client.get(
+        path, headers=headers, params={"period": "7d", "page": 9, "pageSize": 1}
+    ).json()
+    assert week["range"]["from"] == "2026-12-08"
+    assert (week["page"], week["pageSize"], week["total"], week["items"][0]["id"]) == (
+        3,
+        1,
+        3,
+        ids[0],
+    )
+    assert (
+        client.get(path, headers=headers, params={"deviceId": str(other_device.id)}).json()["total"]
+        == 0
+    )
+
+    review_path = f"{path}/{ids[1]}/judgment"
+    request = {"decision": "error", "errorType": "extra", "version": 0, "idempotencyKey": "a"}
+    assert client.post(review_path, headers=headers, json=request).status_code == 200
+    filtered = client.get(
+        path,
+        headers=headers,
+        params={
+            "errorType": "extra",
+            "decision": "error",
+            "deviceId": str(device.id),
+            "aiResult": "unreadable",
+        },
+    ).json()
+    assert [item["id"] for item in filtered["items"]] == [ids[1]]
+    pending = client.get(path, headers=headers, params={"unconfirmedOnly": "true"}).json()
+    assert [item["id"] for item in pending["items"]] == [ids[2]]
+
+    monkeypatch.setattr(inspection_workflow, "utcnow", lambda: midnight + timedelta(hours=2))
+    revise = {"decision": "false-positive", "version": 1, "idempotencyKey": "b"}
+    assert client.post(review_path, headers=headers, json=revise).status_code == 200
+    assert client.get(path, headers=headers, params={"errorType": "extra"}).json()["total"] == 0
+
+
+def test_postgres_feed_hides_uncommitted_events_and_orders_concurrent_writes(
+    pharmacy_api, test_engine, monkeypatch
+):
+    if test_engine.dialect.name != "postgresql":
+        pytest.skip("PostgreSQL row locks are required")
+    client, pharmacy, device, _, _ = pharmacy_api
+    headers = login(client)
+    base = f"/api/v1/pharmacies/{pharmacy.id}"
+    session = str(uuid4())
+    assert (
+        client.post(
+            f"{base}/devices/{device.id}/inspection-sessions",
+            headers=headers,
+            json={"session_id": session},
+        ).status_code
+        == 201
+    )
+    route = f"{base}/inspection-sessions/{session}/pouches"
+    feed = f"{base}/inspection-feed/events"
+    staged = Event()
+    second_attempt = Event()
+    release = Event()
+    append_original = inspection_routes.append_feed
+    lock_original = inspection_routes.lock_feed
+
+    def hold_first_write(db, locked_pharmacy, *, changes=(), sessions=()):
+        append_original(db, locked_pharmacy, changes=changes, sessions=sessions)
+        if changes[0][1].sequence_number == 1:
+            db.flush()
+            staged.set()
+            assert release.wait(10)
+
+    def track_second_lock(db, pharmacy_id):
+        if staged.is_set():
+            second_attempt.set()
+        return lock_original(db, pharmacy_id)
+
+    monkeypatch.setattr(inspection_routes, "append_feed", hold_first_write)
+    monkeypatch.setattr(inspection_routes, "lock_feed", track_second_lock)
+
+    def capture(number):
+        return client.post(
+            route, headers=headers, json={"sequence_number": number, "detected_count": 3}
+        )
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        first = pool.submit(capture, 1)
+        try:
+            assert staged.wait(5)
+            second = pool.submit(capture, 2)
+            assert second_attempt.wait(5)
+            page = client.get(feed, headers=headers, params={"afterSeq": 1}).json()
+            assert page == {"events": [], "nextSeq": 1, "hasMore": False}
+            assert not second.done()
+        finally:
+            release.set()
+        assert first.result(timeout=5).status_code == 201
+        assert second.result(timeout=5).status_code == 201
+    events = client.get(feed, headers=headers, params={"afterSeq": 1}).json()["events"]
+    assert [(event["seq"], event["inspection"]["sequenceNumber"]) for event in events] == [
+        (2, 1),
+        (3, 2),
+    ]
+
+
+def test_inspection_feed_rolls_back_failed_capture_and_reuses_its_cursor(pharmacy_api, monkeypatch):
+    client, pharmacy, device, _, _ = pharmacy_api
+    headers = login(client)
+    base = f"/api/v1/pharmacies/{pharmacy.id}"
+    session = str(uuid4())
+    assert (
+        client.post(
+            f"{base}/devices/{device.id}/inspection-sessions",
+            headers=headers,
+            json={"session_id": session},
+        ).status_code
+        == 201
+    )
+    route = f"{base}/inspection-sessions/{session}/pouches"
+    feed = f"{base}/inspection-feed/events"
+    body = {"sequence_number": 1, "detected_count": 3}
+    append_original = inspection_routes.append_feed
+
+    def fail_before_commit(db, locked_pharmacy, **kwargs):
+        append_original(db, locked_pharmacy, **kwargs)
+        db.flush()
+        raise RuntimeError("test failure before commit")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(inspection_routes, "append_feed", fail_before_commit)
+        with pytest.raises(RuntimeError, match="test failure before commit"):
+            client.post(route, headers=headers, json=body)
+
+    assert client.get(route, headers=headers).json() == []
+    assert client.get(feed, headers=headers, params={"afterSeq": 1}).json()["events"] == []
+    assert client.post(route, headers=headers, json=body).status_code == 201
+    events = client.get(feed, headers=headers, params={"afterSeq": 1}).json()["events"]
+    assert [(event["seq"], event["type"]) for event in events] == [(2, "inspection.created")]

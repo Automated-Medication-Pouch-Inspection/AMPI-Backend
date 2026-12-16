@@ -1,27 +1,17 @@
 from uuid import UUID
 
 from fastapi import APIRouter, HTTPException
-from sqlalchemy import Select, select
+from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from app.api.routes.inspection import PageOffset, PageSize
 from app.core.auth import CurrentSession, PharmacyAccess
+from app.core.inspection_feed import REVIEWABLE, append_feed, lock_feed, pharmacy_pouches
 from app.db.connection import Db
-from app.db.models import Device, InspectionSession, Pouch, PouchReview, PouchStatus, utcnow
+from app.db.models import Pharmacy, Pouch, PouchReview, PouchStatus, utcnow
 from app.schemas.inspection import PouchResponse, ReviewRequest, ReviewResponse
 
 router = APIRouter(prefix="/pharmacies/{pharmacy_id}/pouches", tags=["reviews"])
-
-REVIEWABLE = (PouchStatus.ANOMALY, PouchStatus.UNREADABLE, PouchStatus.PATTERN_UNCONFIRMED)
-
-
-def pharmacy_pouches(pharmacy_id: UUID) -> Select[tuple[Pouch]]:
-    return (
-        select(Pouch)
-        .join(InspectionSession, InspectionSession.id == Pouch.session_id)
-        .join(Device, Device.id == InspectionSession.device_id)
-        .where(Device.pharmacy_id == pharmacy_id)
-    )
 
 
 def find_pouch(db: Session, pharmacy_id: UUID, pouch_id: UUID, *, lock: bool = False) -> Pouch:
@@ -30,6 +20,13 @@ def find_pouch(db: Session, pharmacy_id: UUID, pouch_id: UUID, *, lock: bool = F
     if pouch is None:
         raise HTTPException(status_code=404, detail="pouch_not_found")
     return pouch
+
+
+def record_review(db: Session, pharmacy: Pharmacy, pouch: Pouch, review: PouchReview) -> None:
+    pouch.reviewed_at = review.created_at
+    pouch.review_decision = review.decision
+    db.add(review)
+    append_feed(db, pharmacy, changes=[("inspection.judged", pouch)])
 
 
 @router.get("", response_model=list[PouchResponse])
@@ -73,21 +70,19 @@ def review_pouch(
     authentication: CurrentSession,
     db: Db,
 ) -> PouchReview:
+    pharmacy = lock_feed(db, access.pharmacy_id)
     pouch = find_pouch(db, access.pharmacy_id, pouch_id, lock=True)
     if pouch.status not in REVIEWABLE:
         raise HTTPException(status_code=409, detail="pouch_not_reviewable")
 
-    reviewed_at = utcnow()
     review = PouchReview(
         pouch_id=pouch.id,
         reviewer_id=authentication.account.id,
         decision=body.decision,
         action_completed=body.action_completed,
         note=body.note,
-        created_at=reviewed_at,
+        created_at=utcnow(),
     )
-    pouch.reviewed_at = reviewed_at
-    pouch.review_decision = body.decision
-    db.add(review)
+    record_review(db, pharmacy, pouch, review)
     db.commit()
     return review
