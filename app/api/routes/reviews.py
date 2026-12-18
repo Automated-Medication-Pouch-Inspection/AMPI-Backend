@@ -6,7 +6,13 @@ from sqlalchemy.orm import Session
 
 from app.api.routes.inspection import PageOffset, PageSize
 from app.core.auth import CurrentSession, PharmacyAccess
-from app.core.inspection_feed import REVIEWABLE, append_feed, lock_feed, pharmacy_pouches
+from app.core.inspection_feed import (
+    REVIEWABLE,
+    UNCONFIRMED,
+    append_feed,
+    lock_feed,
+    pharmacy_pouches,
+)
 from app.db.connection import Db
 from app.db.models import Pharmacy, Pouch, PouchReview, PouchStatus, utcnow
 from app.schemas.inspection import PouchResponse, ReviewRequest, ReviewResponse
@@ -42,7 +48,7 @@ def list_pouches(
     if status is not None:
         query = query.where(Pouch.status == status)
     if unreviewed_only:
-        query = query.where(Pouch.status.in_(REVIEWABLE), Pouch.reviewed_at.is_(None))
+        query = query.where(UNCONFIRMED)
     return list(
         db.scalars(
             query.order_by(Pouch.received_at.desc(), Pouch.id.desc()).limit(limit).offset(offset)

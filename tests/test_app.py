@@ -4,6 +4,7 @@ from pydantic import ValidationError
 
 from app.core.config import Settings
 from app.main import create_app
+from app.schemas.inspection import ReceivePouchRequest
 from app.schemas.inspection_workflow import JudgmentInput
 
 
@@ -54,6 +55,14 @@ def test_swagger_describes_browser_session_and_judgment_contract():
     assert events["responses"]["409"]["content"]["application/json"]["example"] == {
         "detail": "inspection_feed_cursor_ahead"
     }
+    assert f"{base}/inspection-feed/summary" in paths
+    queue = paths[f"{base}/inspection-feed/unconfirmed"]["get"]
+    assert {item["name"] for item in queue["parameters"]} == {
+        "pharmacy_id",
+        "limit",
+        "deviceId",
+        "afterId",
+    }
     judgment = paths[f"{base}/inspections/{{pouch_id}}/judgment"]["post"]
     examples = judgment["requestBody"]["content"]["application/json"]["examples"]
     assert {JudgmentInput.model_validate(item["value"]).decision for item in examples.values()} == {
@@ -74,6 +83,20 @@ def test_swagger_describes_browser_session_and_judgment_contract():
         "unconfirmedOnly",
         "page",
         "pageSize",
+    }
+    image = paths[f"{base}/inspections/{{pouch_id}}/images/{{view}}"]["get"]
+    assert image["responses"]["200"]["content"]["image/png"]["schema"]["format"] == "binary"
+    request_schema = schema["components"]["schemas"]["ReceivePouchRequest"]
+    assert {"captured_at", "captures"} <= request_schema["properties"].keys()
+    examples = [ReceivePouchRequest.model_validate(item) for item in request_schema["examples"]]
+    assert any(capture.image_base64 for item in examples for capture in item.captures)
+    heartbeat = paths[f"{base}/devices/{{device_id}}/heartbeat"]["post"]
+    assert heartbeat["security"] == [{"EdgeBearer": []}]
+    pouch = paths[f"{base}/inspection-sessions/{{session_id}}/pouches"]["post"]
+    assert {entry for requirement in pouch["security"] for entry in requirement} == {
+        "EdgeBearer",
+        "HTTPBearer",
+        "APIKeyCookie",
     }
 
 

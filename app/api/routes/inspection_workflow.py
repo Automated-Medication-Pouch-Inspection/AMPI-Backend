@@ -1,7 +1,6 @@
-from datetime import UTC, date, datetime, time, timedelta
+from datetime import timedelta
 from typing import Annotated
 from uuid import UUID
-from zoneinfo import ZoneInfo
 
 from fastapi import APIRouter, Body, HTTPException, Query, Response
 from fastapi.responses import JSONResponse
@@ -10,17 +9,32 @@ from sqlalchemy import func, select, tuple_
 from app.api.responses import PHARMACY_ACCESS_ERRORS
 from app.api.routes.reviews import find_pouch, record_review
 from app.core.auth import CurrentSession, PharmacyAccess
+from app.core.device_status import device_masking_status
 from app.core.inspection_feed import (
     AI_RESULTS,
+    KOREA,
     REVIEWABLE,
-    as_utc,
+    UNCONFIRMED,
     count_unconfirmed,
+    korean_midnight,
     lock_feed,
     pharmacy_pouches,
     read_inspections,
 )
 from app.db.connection import Db
-from app.db.models import Device, Pouch, PouchErrorType, PouchReview, ReviewDecision, utcnow
+from app.db.models import (
+    Device,
+    InspectionSession,
+    Pouch,
+    PouchErrorType,
+    PouchImage,
+    PouchReview,
+    ReviewDecision,
+    as_utc,
+    pouch_capture_time,
+    utcnow,
+)
+from app.schemas.inspection import CameraView
 from app.schemas.inspection_feed import AiResult
 from app.schemas.inspection_workflow import (
     HistoryPage,
@@ -39,7 +53,6 @@ router = APIRouter(
     tags=["inspection workflow"],
     responses=PHARMACY_ACCESS_ERRORS,
 )
-KOREA = ZoneInfo("Asia/Seoul")
 HISTORY_DAYS = {"today": 1, "yesterday": 1, "7d": 7, "30d": 30}
 JUDGMENT_DECISIONS = {
     "error": ReviewDecision.CONFIRMED_ERROR,
@@ -68,10 +81,6 @@ JUDGMENT_REQUEST_EXAMPLES = {
         },
     },
 }
-
-
-def korean_midnight(day: date) -> datetime:
-    return datetime.combine(day, time.min, KOREA).astimezone(UTC)
 
 
 @router.get(
@@ -106,8 +115,8 @@ def inspection_history(
     end = today - timedelta(days=1) if period == "yesterday" else today
     start = end - timedelta(days=HISTORY_DAYS[period] - 1)
     query = pharmacy_pouches(access.pharmacy_id).where(
-        Pouch.received_at >= korean_midnight(start),
-        Pouch.received_at < korean_midnight(end + timedelta(days=1)),
+        pouch_capture_time >= korean_midnight(start),
+        pouch_capture_time < korean_midnight(end + timedelta(days=1)),
     )
     if device_id is not None:
         query = query.where(Device.id == device_id)
@@ -128,14 +137,14 @@ def inspection_history(
             PouchReview.error_type == error_type
         )
     if unconfirmed_only:
-        query = query.where(Pouch.status.in_(REVIEWABLE), Pouch.reviewed_at.is_(None))
+        query = query.where(UNCONFIRMED)
 
     total = db.scalar(query.with_only_columns(func.count())) or 0
     page = min(page, max(1, (total + page_size - 1) // page_size))
     pouch_ids = list(
         db.scalars(
             query.with_only_columns(Pouch.id)
-            .order_by(Pouch.received_at.desc(), Pouch.id.desc())
+            .order_by(pouch_capture_time.desc(), Pouch.id.desc())
             .limit(page_size)
             .offset((page - 1) * page_size)
         )
@@ -159,7 +168,8 @@ def inspection_history(
     summary="약포지 상세와 직전·직후 ID",
     description=(
         "포지 UUID로 개별 포지, 약사 판정과 재판정 이력을 조회합니다. "
-        "`prevId`와 `nextId`는 같은 장비의 같은 한국 날짜에 속한 인접 포지입니다."
+        "`prevId`와 `nextId`는 같은 장비의 같은 한국 촬영 날짜에 속한 인접 포지입니다. "
+        "`images`에서 상·하단 촬영본과 검출 위치, 마스킹 상태를 확인할 수 있습니다."
     ),
 )
 def inspection_detail(
@@ -173,22 +183,57 @@ def inspection_detail(
         .with_only_columns(Pouch.id)
         .where(
             Device.id == current.device_id,
-            Pouch.received_at >= korean_midnight(day),
-            Pouch.received_at < korean_midnight(day + timedelta(days=1)),
+            pouch_capture_time >= korean_midnight(day),
+            pouch_capture_time < korean_midnight(day + timedelta(days=1)),
         )
     )
-    order = tuple_(Pouch.received_at, Pouch.id)
-    position = (as_utc(pouch.received_at), pouch.id)
+    order = tuple_(pouch_capture_time, Pouch.id)
+    position = (as_utc(pouch.captured_at or pouch.received_at), pouch.id)
     prev_id = db.scalar(
         neighbors.where(order < position)
-        .order_by(Pouch.received_at.desc(), Pouch.id.desc())
+        .order_by(pouch_capture_time.desc(), Pouch.id.desc())
         .limit(1)
     )
     next_id = db.scalar(
-        neighbors.where(order > position).order_by(Pouch.received_at, Pouch.id).limit(1)
+        neighbors.where(order > position).order_by(pouch_capture_time, Pouch.id).limit(1)
     )
     response.headers["Cache-Control"] = "no-store"
     return InspectionDetail(**current.model_dump(), prev_id=prev_id, next_id=next_id)
+
+
+@router.get(
+    "/{pouch_id}/images/{view}",
+    response_class=Response,
+    summary="마스킹된 상·하단 약포지 이미지 조회",
+    description=(
+        "상세 또는 실시간 응답에 포함된 상대 URL입니다. "
+        "로그인한 해당 약국 구성원만 마스킹이 완료된 촬영본을 읽을 수 있습니다."
+    ),
+    responses={200: {"content": {"image/png": {"schema": {"type": "string", "format": "binary"}}}}},
+)
+def inspection_image(pouch_id: UUID, view: CameraView, access: PharmacyAccess, db: Db) -> Response:
+    row = db.execute(
+        select(PouchImage.content, Device)
+        .join(Pouch, Pouch.id == PouchImage.pouch_id)
+        .join(InspectionSession, InspectionSession.id == Pouch.session_id)
+        .join(Device, Device.id == InspectionSession.device_id)
+        .where(
+            Device.pharmacy_id == access.pharmacy_id,
+            PouchImage.pouch_id == pouch_id,
+            PouchImage.view == view,
+            PouchImage.masking_status == "ok",
+        )
+    ).one_or_none()
+    if row is None:
+        raise HTTPException(status_code=404, detail="inspection_image_not_found")
+    content, device = row
+    if device.edge_token_hash is not None and device_masking_status(device, utcnow()) != "ok":
+        raise HTTPException(status_code=404, detail="inspection_image_not_found")
+    return Response(
+        content=content,
+        media_type="image/png",
+        headers={"Cache-Control": "private, no-store", "X-Content-Type-Options": "nosniff"},
+    )
 
 
 @router.post(

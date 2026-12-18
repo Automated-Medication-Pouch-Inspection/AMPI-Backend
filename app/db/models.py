@@ -9,8 +9,10 @@ from sqlalchemy import (
     DateTime,
     ForeignKey,
     Index,
+    LargeBinary,
     String,
     UniqueConstraint,
+    func,
     text,
 )
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column
@@ -22,6 +24,10 @@ class Base(DeclarativeBase):
 
 def utcnow() -> datetime:
     return datetime.now(UTC)
+
+
+def as_utc(value: datetime) -> datetime:
+    return value.replace(tzinfo=UTC) if value.tzinfo is None else value.astimezone(UTC)
 
 
 class Role(StrEnum):
@@ -104,11 +110,20 @@ class LoginSession(Base):
 
 class Device(Base):
     __tablename__ = "devices"
-    __table_args__ = (UniqueConstraint("pharmacy_id", "name", name="uq_device_pharmacy_name"),)
+    __table_args__ = (
+        UniqueConstraint("pharmacy_id", "name", name="uq_device_pharmacy_name"),
+        Index("ix_devices_pharmacy_heartbeat", "pharmacy_id", "heartbeat_at"),
+    )
 
     id: Mapped[UUID] = mapped_column(primary_key=True, default=uuid4)
     pharmacy_id: Mapped[UUID] = mapped_column(ForeignKey("pharmacies.id"))
     name: Mapped[str] = mapped_column(String(120))
+    edge_token_hash: Mapped[str | None] = mapped_column(String(64))
+    telemetry: Mapped[dict | None] = mapped_column(JSON(none_as_null=True))
+    heartbeat_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    heartbeat_expired_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    offline_since: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    desired_camera_id: Mapped[str | None] = mapped_column(String(160))
 
 
 class InspectionSession(Base):
@@ -153,8 +168,36 @@ class Pouch(Base):
     expected_count: Mapped[int | None]
     status: Mapped[str] = mapped_column(String(24))
     received_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+    captured_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    unreadable_reason: Mapped[str | None] = mapped_column(String(32))
     reviewed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     review_decision: Mapped[str | None] = mapped_column(String(24))
+
+
+pouch_capture_time = func.coalesce(Pouch.captured_at, Pouch.received_at)
+Index("ix_pouches_capture_time", pouch_capture_time, Pouch.id)
+
+
+class PouchImage(Base):
+    __tablename__ = "pouch_images"
+    __table_args__ = (
+        CheckConstraint("view IN ('top', 'bottom')", name="ck_pouch_image_view"),
+        CheckConstraint(
+            "masking_status IN ('ok', 'failed', 'unknown')", name="ck_pouch_image_masking"
+        ),
+        CheckConstraint(
+            "(masking_status = 'ok') = (content IS NOT NULL)", name="ck_pouch_image_content"
+        ),
+    )
+
+    pouch_id: Mapped[UUID] = mapped_column(
+        ForeignKey("pouches.id", ondelete="CASCADE"), primary_key=True
+    )
+    view: Mapped[str] = mapped_column(String(6), primary_key=True)
+    masking_status: Mapped[str] = mapped_column(String(7))
+    detected_count: Mapped[int | None]
+    detections: Mapped[list[dict]] = mapped_column(JSON)
+    content: Mapped[bytes | None] = mapped_column(LargeBinary, deferred=True)
 
 
 class PouchReview(Base):

@@ -1,17 +1,38 @@
 from typing import Annotated
 from uuid import UUID
 
-from fastapi import APIRouter, HTTPException, Query, Response
+from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response
 from sqlalchemy import select, update
 from sqlalchemy.exc import IntegrityError
-from sqlalchemy.orm import Session
+from sqlalchemy.orm import Session, undefer
 
 from app.api.responses import PHARMACY_ACCESS_ERRORS
-from app.core.auth import CurrentSession, PharmacyAccess
+from app.core.auth import (
+    EDGE_TOKEN_PREFIX,
+    CurrentSession,
+    EdgeCredentials,
+    PharmacyAccess,
+    SessionCookieCredentials,
+    UserBearerCredentials,
+    authenticate,
+    require_pharmacy,
+    verify_edge_token,
+)
+from app.core.device_status import device_status
 from app.core.inspection_feed import PouchEventType, append_feed, lock_feed
+from app.core.inspection_images import encode_camera_image
 from app.core.patterns import PATTERN_WINDOW_SIZE, expected_count, learn_pattern
 from app.db.connection import Db
-from app.db.models import Device, InspectionSession, Pouch, PouchStatus, utcnow
+from app.db.models import (
+    Device,
+    InspectionSession,
+    Membership,
+    Pouch,
+    PouchImage,
+    PouchStatus,
+    as_utc,
+    utcnow,
+)
 from app.schemas.inspection import (
     DeviceResponse,
     InspectionResponse,
@@ -41,6 +62,28 @@ def find_session(
     return inspection
 
 
+def require_pouch_writer(
+    request: Request,
+    pharmacy_id: UUID,
+    session_id: UUID,
+    db: Db,
+    edge: EdgeCredentials,
+    credentials: UserBearerCredentials,
+    cookie: SessionCookieCredentials,
+) -> Device | Membership:
+    if edge is not None and edge.credentials.startswith(EDGE_TOKEN_PREFIX):
+        device = db.scalar(
+            select(Device)
+            .join(InspectionSession, InspectionSession.device_id == Device.id)
+            .where(Device.pharmacy_id == pharmacy_id, InspectionSession.id == session_id)
+        )
+        return verify_edge_token(device, edge)
+    return require_pharmacy(pharmacy_id, authenticate(request, credentials, cookie, db), db)
+
+
+PouchWriter = Annotated[Device | Membership, Depends(require_pouch_writer)]
+
+
 def mark_closed(db: Session, inspection: InspectionSession) -> list[Pouch]:
     inspection.ended_at = utcnow()
     if inspection.pattern is not None:
@@ -65,6 +108,22 @@ def classify_pouch(pouch: Pouch, pattern: list[int] | None) -> None:
         pouch.status = PouchStatus.MATCH
     else:
         pouch.status = PouchStatus.ANOMALY
+
+
+def same_captures(db: Session, pouch_id: UUID, captures: list[PouchImage]) -> bool:
+    stored = list(
+        db.scalars(
+            select(PouchImage)
+            .where(PouchImage.pouch_id == pouch_id)
+            .options(undefer(PouchImage.content))
+            .order_by(PouchImage.view)
+        )
+    )
+    return len(stored) == len(captures) and all(
+        (saved.view, saved.masking_status, saved.detected_count, saved.detections, saved.content)
+        == (sent.view, sent.masking_status, sent.detected_count, sent.detections, sent.content)
+        for saved, sent in zip(stored, captures, strict=True)
+    )
 
 
 @router.get(
@@ -198,18 +257,64 @@ def close_inspection(session_id: UUID, access: PharmacyAccess, db: Db) -> Inspec
     summary="영상 또는 장비의 포지 검출 결과 등록",
     description=(
         "포지 실제 순번과 검출 수량을 기록합니다. 수량을 판독할 수 없으면 null을 보냅니다. "
-        "같은 세션에 동일 순번과 수량을 다시 보내면 기존 포지를 반환합니다."
+        "`captures`에 같은 포지의 상·하단 결과를 함께 보낼 수 있습니다. 두 수량이 다르면 "
+        "`camera_count_mismatch` 사유로 판독 불가 처리합니다. 마스킹이 완료된 이미지만 보냅니다. "
+        "계정 인증이나 세션 장비의 Edge 토큰으로 등록합니다. "
+        "같은 세션·순번에 같은 결과를 재전송하면 기존 포지를 반환합니다."
     ),
     responses={
         200: {"model": PouchResponse, "description": "동일한 포지 결과가 이미 등록됨"},
         404: {"description": "검수 세션을 찾을 수 없음"},
-        409: {"description": "동일 순번의 수량이 다르거나 검수 세션이 닫힘"},
+        409: {"description": "요청 충돌, 닫힌 검수 세션, Edge 연결 또는 마스킹 사용 불가"},
+        422: {
+            "description": "요청 형식, 이미지 형식 또는 이미지 크기가 올바르지 않습니다.",
+            "content": {
+                "application/json": {
+                    "schema": {
+                        "anyOf": [
+                            {"$ref": "#/components/schemas/HTTPValidationError"},
+                            {"$ref": "#/components/schemas/ErrorDetail"},
+                        ]
+                    },
+                    "example": {"detail": "invalid_capture_image"},
+                }
+            },
+        },
     },
 )
 def receive_pouch(
-    session_id: UUID, body: ReceivePouchRequest, access: PharmacyAccess, response: Response, db: Db
+    session_id: UUID,
+    body: ReceivePouchRequest,
+    access: PouchWriter,
+    response: Response,
+    db: Db,
+    edge: EdgeCredentials,
 ) -> Pouch:
+    counts = {
+        capture.detected_count for capture in body.captures if capture.detected_count is not None
+    }
+    mismatched = len(counts) > 1
+    detected_count = None if mismatched else body.detected_count
+    unreadable_reason = "camera_count_mismatch" if mismatched else None
+    captured_at = as_utc(body.captured_at) if body.captured_at is not None else None
+    captures = [
+        PouchImage(
+            view=capture.view,
+            masking_status=capture.masking_status,
+            detected_count=capture.detected_count,
+            detections=[detection.model_dump() for detection in capture.detections],
+            content=(
+                encode_camera_image(capture.image_base64)
+                if capture.image_base64 is not None
+                else None
+            ),
+        )
+        for capture in sorted(body.captures, key=lambda capture: capture.view)
+    ]
     pharmacy = lock_feed(db, access.pharmacy_id)
+    if isinstance(access, Device):
+        db.refresh(access)
+        verify_edge_token(access, edge)
     inspection = find_session(db, access.pharmacy_id, session_id, lock=True)
     existing = db.scalar(
         select(Pouch).where(
@@ -217,20 +322,44 @@ def receive_pouch(
         )
     )
     if existing is not None:
-        if existing.detected_count != body.detected_count:
+        if existing.detected_count != detected_count:
             raise HTTPException(status_code=409, detail="pouch_sequence_conflict")
+        if captured_at is not None and (
+            existing.captured_at is None or captured_at != as_utc(existing.captured_at)
+        ):
+            raise HTTPException(status_code=409, detail="pouch_capture_conflict")
+        if captures and (
+            existing.unreadable_reason != unreadable_reason
+            or not same_captures(db, existing.id, captures)
+        ):
+            raise HTTPException(status_code=409, detail="pouch_capture_conflict")
         response.status_code = 200
         return existing
     if inspection.ended_at is not None:
         raise HTTPException(status_code=409, detail="inspection_session_closed")
+    if isinstance(access, Device):
+        status = device_status(access, utcnow())
+        if status.connection != "online":
+            raise HTTPException(status_code=409, detail="edge_device_unavailable")
+        if status.masking_status != "ok" and any(
+            capture.content is not None for capture in captures
+        ):
+            raise HTTPException(status_code=409, detail="edge_masking_unavailable")
 
     pouch = Pouch(
         session_id=session_id,
         sequence_number=body.sequence_number,
-        detected_count=body.detected_count,
+        detected_count=detected_count,
+        unreadable_reason=unreadable_reason,
+        captured_at=captured_at,
     )
     classify_pouch(pouch, inspection.pattern)
     db.add(pouch)
+    if captures:
+        db.flush()
+        for capture in captures:
+            capture.pouch_id = pouch.id
+        db.add_all(captures)
     changes: list[tuple[PouchEventType, Pouch]] = [("inspection.created", pouch)]
     sessions = []
 

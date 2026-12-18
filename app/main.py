@@ -1,13 +1,30 @@
 from contextlib import asynccontextmanager
 
-from fastapi import FastAPI
+from fastapi import FastAPI, Request
+from fastapi.exception_handlers import request_validation_exception_handler
+from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import JSONResponse
 from sqlalchemy.orm import sessionmaker
 
 from app import __version__
 from app.api.router import api_router
 from app.core.config import Settings
 from app.db.connection import create_db_engine
+
+
+async def validation_exception_handler(
+    request: Request, error: RequestValidationError
+) -> JSONResponse:
+    if (
+        request.method == "POST"
+        and "session_id" in request.path_params
+        and request.url.path.endswith("/pouches")
+    ):
+        # 포지 요청의 오류 응답에서 촬영 데이터나 원본 입력을 다시 보내지 않습니다.
+        details = [{key: issue[key] for key in ("type", "loc", "msg")} for issue in error.errors()]
+        return JSONResponse(status_code=422, content={"detail": details})
+    return await request_validation_exception_handler(request, error)
 
 
 @asynccontextmanager
@@ -47,6 +64,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 "description": "S-04 · S-05 포지 상세, 약사 판정과 이력",
             },
             {"name": "inspection", "description": "S-03 · S-06 등록 장비, 검수 세션과 포지 수집"},
+            {"name": "devices", "description": "S-06 장비 등록, Edge 상태와 외부 카메라"},
             {"name": "reviews", "description": "기존 포지 미확인 목록과 판정 이력"},
             {"name": "health", "description": "서버 상태"},
         ],
@@ -57,6 +75,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         lifespan=lifespan,
     )
     application.state.settings = settings
+    application.add_exception_handler(RequestValidationError, validation_exception_handler)
     engine = create_db_engine(settings.database_url) if settings.database_url else None
     application.state.db_engine = engine
     application.state.db_session_factory = (
