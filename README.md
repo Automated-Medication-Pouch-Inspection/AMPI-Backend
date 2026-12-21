@@ -1,4 +1,4 @@
-# AMPI Backend
+# MEDILUX Backend
 
 FastAPI로 API 개발을 시작하기 위한 기본 프로젝트입니다. 서버 실행, 설정 관리, API 경로 분리, 응답 형식 정의, 기본 테스트를 포함합니다.
 
@@ -142,11 +142,13 @@ python -m app.bootstrap --email manager@example.com --name "테스트 관리자"
 | `GET /pharmacies/{pharmacy_id}/inspection-sessions/{session_id}` | `pattern_status`로 학습 중·확정·미확정을 구분합니다. |
 | `POST /pharmacies/{pharmacy_id}/inspection-sessions/{session_id}/pouches` | 테스트 검출 결과로 `{"sequence_number": 1, "detected_count": 3}`을 보냅니다. 판독 불가는 `detected_count: null`입니다. |
 | `GET /pharmacies/{pharmacy_id}/inspection-sessions/{session_id}/pouches` | 세션의 포지별 결과를 실제 순번으로 조회합니다. |
+| `GET /pharmacies/{pharmacy_id}/inspection-feed/snapshot` | 현재 검수 세션, 최신 약포지와 마지막 이벤트 순번을 조회합니다. |
+| `GET /pharmacies/{pharmacy_id}/inspection-feed/events?afterSeq=0` | 마지막으로 반영한 순번 이후의 검수 변경을 조회합니다. |
 | `POST /pharmacies/{pharmacy_id}/inspection-sessions/{session_id}/close` | 검수를 종료합니다. 패턴을 찾지 못한 세션은 미확정으로 남습니다. |
 | `GET /pharmacies/{pharmacy_id}/pouches?unreviewed_only=true` | 약사 확인이 필요한 포지를 조회합니다. |
 | `GET·POST /pharmacies/{pharmacy_id}/pouches/{pouch_id}/reviews` | 판정 이력을 조회하거나 새 판정·조치 여부를 기록합니다. |
 
-현재 포지 이벤트는 테스트 연동용으로 약국 계정 인증을 거칩니다. 실제 Edge 연동 단계에서 장비 인증을 분리합니다. 요청·응답 필드와 판정 코드는 Swagger UI의 OpenAPI 명세에서 확인할 수 있습니다.
+포지 등록은 약국 계정 또는 해당 세션 장비의 Edge 토큰으로 인증합니다. 장비는 상태 보고로 온라인 상태를 유지하고 판독 결과를 포지 등록 API로 전송합니다. 요청·응답 필드와 판정 코드는 Swagger UI의 OpenAPI 명세에서 확인할 수 있습니다.
 
 ## 테스트와 코드 검사
 
