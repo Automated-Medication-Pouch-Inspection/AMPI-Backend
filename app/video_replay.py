@@ -7,6 +7,7 @@ import re
 import sys
 from collections.abc import Iterator
 from pathlib import Path
+from typing import Literal
 from urllib.error import HTTPError, URLError
 from urllib.parse import urlencode
 from urllib.request import Request, urlopen
@@ -14,11 +15,20 @@ from urllib.request import Request, urlopen
 from pydantic import BaseModel, Field
 
 
+class InferenceConfigurationError(RuntimeError):
+    pass
+
+
+class LowConfidenceError(RuntimeError):
+    pass
+
+
 class PouchSample(BaseModel):
     id: str = Field(pattern=r"^[a-z0-9-]+$")
     at_seconds: float = Field(ge=0, allow_inf_nan=False)
     crop: tuple[int, int, int, int]
-    visible_count: int = Field(ge=0)
+    visible_count: int | None = Field(ge=0)
+    clockwise_rotation: Literal[0, 90, 180, 270] = 0
 
 
 class ReplayManifest(BaseModel):
@@ -37,11 +47,21 @@ class ReplayManifest(BaseModel):
 
 
 def extract_samples(
-    video_path: Path, manifest: ReplayManifest, output: Path, pad_size: int = 0
+    video_path: Path,
+    manifest: ReplayManifest,
+    output: Path,
+    pad_size: int = 0,
+    *,
+    fit_pad: bool = False,
 ) -> Iterator[tuple[PouchSample, Path, float]]:
     import av
     from PIL import Image
 
+    rotations = {
+        90: Image.Transpose.ROTATE_270,
+        180: Image.Transpose.ROTATE_180,
+        270: Image.Transpose.ROTATE_90,
+    }
     pending = iter(manifest.ordered_samples())
     sample = next(pending)
     with av.open(str(video_path)) as video:
@@ -67,7 +87,11 @@ def extract_samples(
                         selected_frame, selected_time = earlier_frame, earlier_time
                 crop_path = output / f"{sample.id}.jpg"
                 crop = selected_frame.to_image().crop(sample.crop)
+                if sample.clockwise_rotation:
+                    crop = crop.transpose(rotations[sample.clockwise_rotation])
                 if pad_size:
+                    if fit_pad:
+                        crop.thumbnail((pad_size, pad_size), Image.Resampling.LANCZOS)
                     if pad_size < max(crop.size):
                         raise ValueError(f"{sample.id}: 패딩 크기가 자르기 영역보다 작습니다.")
                     canvas = Image.new("RGB", (pad_size, pad_size), (135, 135, 135))
@@ -84,25 +108,84 @@ def extract_samples(
     raise ValueError(f"{sample.id}: 영상에서 지정한 시각의 프레임을 찾을 수 없습니다.")
 
 
-def count_pills(predictions: list[dict], minimum_box_area: int = 0) -> int:
+def select_pills(
+    predictions: list[dict],
+    minimum_box_area: int = 0,
+    *,
+    deduplicate: bool = False,
+) -> list[dict]:
     pills = [item for item in predictions if item["class"].casefold() == "pills"]
-    if not minimum_box_area:
-        return len(pills)
+    if minimum_box_area or deduplicate:
+        for pill in pills:
+            if any(
+                not isinstance(size, (int, float)) or not math.isfinite(size) or size <= 0
+                for size in (pill.get("width"), pill.get("height"))
+            ):
+                raise RuntimeError("검출 결과의 바운딩 박스 크기가 올바르지 않습니다.")
+        pills = [pill for pill in pills if pill["width"] * pill["height"] >= minimum_box_area]
+    if not deduplicate:
+        return pills
 
-    count = 0
     for pill in pills:
-        width, height = pill.get("width"), pill.get("height")
         if any(
-            not isinstance(size, (int, float)) or not math.isfinite(size) or size <= 0
-            for size in (width, height)
+            not isinstance(value, (int, float)) or not math.isfinite(value)
+            for value in (pill.get("x"), pill.get("y"), pill.get("confidence"))
         ):
-            raise RuntimeError("검출 결과의 바운딩 박스 크기가 올바르지 않습니다.")
-        count += width * height >= minimum_box_area
-    return count
+            raise RuntimeError("검출 결과의 바운딩 박스 위치 또는 신뢰도가 올바르지 않습니다.")
+    selected = []
+    for pill in sorted(pills, key=lambda item: item["confidence"], reverse=True):
+        if not any(duplicate_boxes(pill, kept) for kept in selected):
+            selected.append(pill)
+    return selected
+
+
+def duplicate_boxes(first: dict, second: dict) -> bool:
+    def overlap(axis: str, size: str) -> float:
+        right = min(first[axis] + first[size] / 2, second[axis] + second[size] / 2)
+        left = max(first[axis] - first[size] / 2, second[axis] - second[size] / 2)
+        return max(0, right - left)
+
+    intersection = overlap("x", "width") * overlap("y", "height")
+    first_area = first["width"] * first["height"]
+    second_area = second["width"] * second["height"]
+    union = first_area + second_area - intersection
+    width = max(first["width"], second["width"])
+    height = max(first["height"], second["height"])
+    near_same_center = (
+        abs(first["x"] - second["x"]) <= 0.18 * width
+        and abs(first["y"] - second["y"]) <= 0.18 * height
+    )
+    return intersection / union >= 0.47 or (
+        near_same_center and intersection / min(first_area, second_area) >= 0.84
+    )
+
+
+def count_pills(
+    predictions: list[dict],
+    minimum_box_area: int = 0,
+    *,
+    deduplicate: bool = False,
+    minimum_peak_confidence: float = 0.0,
+) -> int:
+    pills = select_pills(predictions, minimum_box_area, deduplicate=deduplicate)
+    if (
+        minimum_peak_confidence
+        and pills
+        and all(item["confidence"] < minimum_peak_confidence for item in pills)
+    ):
+        raise LowConfidenceError("이 프레임에서 검출한 알약의 신뢰도가 낮습니다.")
+    return len(pills)
 
 
 def infer_count(
-    image: Path, model_id: str, key: str, confidence: int, minimum_box_area: int = 0
+    image: Path,
+    model_id: str,
+    key: str,
+    confidence: int,
+    minimum_box_area: int = 0,
+    *,
+    deduplicate: bool = False,
+    minimum_peak_confidence: float = 0.0,
 ) -> int:
     query = urlencode({"api_key": key, "confidence": confidence})
     request = Request(
@@ -114,6 +197,10 @@ def infer_count(
         with urlopen(request, timeout=20) as response:
             payload = json.load(response)
     except HTTPError as error:
+        if error.code in (401, 403, 404):
+            raise InferenceConfigurationError(
+                f"Roboflow 인증 또는 모델 설정을 확인하세요 (HTTP {error.code})."
+            ) from None
         raise RuntimeError(f"Roboflow 추론 요청이 실패했습니다(HTTP {error.code}).") from None
     except (URLError, TimeoutError):
         raise RuntimeError("Roboflow 추론 서비스에 연결하지 못했습니다.") from None
@@ -123,7 +210,12 @@ def infer_count(
         not isinstance(item, dict) or not isinstance(item.get("class"), str) for item in predictions
     ):
         raise RuntimeError("Roboflow 응답에 검출 결과가 없습니다.")
-    return count_pills(predictions, minimum_box_area)
+    return count_pills(
+        predictions,
+        minimum_box_area,
+        deduplicate=deduplicate,
+        minimum_peak_confidence=minimum_peak_confidence,
+    )
 
 
 def main() -> int:
@@ -175,7 +267,11 @@ def main() -> int:
                     "image": crop.name,
                     "visible_count": sample.visible_count,
                     "detected_count": count,
-                    "matches": count == sample.visible_count if args.infer else None,
+                    "matches": (
+                        count == sample.visible_count
+                        if args.infer and sample.visible_count is not None
+                        else None
+                    ),
                 }
             )
         report = {
@@ -199,8 +295,9 @@ def main() -> int:
         print(f"검수용 이미지 {len(results)}장 추출 완료")
         return 0
     matches = sum(result["matches"] is True for result in results)
-    print(f"검출 수량과 기준 수량 일치: {matches}/{len(results)}")
-    return 0 if matches == len(results) else 1
+    labeled = sum(result["matches"] is not None for result in results)
+    print(f"검출 수량과 기준 수량 일치: {matches}/{labeled}")
+    return 0 if matches == labeled else 1
 
 
 if __name__ == "__main__":

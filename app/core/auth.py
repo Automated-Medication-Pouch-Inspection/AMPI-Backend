@@ -1,7 +1,7 @@
 from dataclasses import dataclass
 from functools import lru_cache
 from hashlib import sha256
-from secrets import token_urlsafe
+from secrets import compare_digest, token_urlsafe
 from typing import Annotated
 from uuid import UUID
 
@@ -11,10 +11,12 @@ from pwdlib import PasswordHash
 from sqlalchemy import select
 
 from app.db.connection import Db
-from app.db.models import Account, LoginSession, Membership, utcnow
+from app.db.models import Account, Device, LoginSession, Membership, utcnow
 
 password_hasher = PasswordHash.recommended()
 bearer = HTTPBearer(auto_error=False)
+edge_bearer = HTTPBearer(scheme_name="EdgeBearer", auto_error=False)
+EDGE_TOKEN_PREFIX = "ampi_edge_"
 SESSION_COOKIE = "ampi_session"
 SESSION_COOKIE_PATH = "/api/v1"
 session_cookie = APIKeyCookie(name=SESSION_COOKIE, auto_error=False)
@@ -49,6 +51,25 @@ def digest_token(token: str) -> str:
     return sha256(token.encode()).hexdigest()
 
 
+EdgeCredentials = Annotated[HTTPAuthorizationCredentials | None, Depends(edge_bearer)]
+UserBearerCredentials = Annotated[HTTPAuthorizationCredentials | None, Depends(bearer)]
+SessionCookieCredentials = Annotated[str | None, Depends(session_cookie)]
+
+
+def verify_edge_token(
+    device: Device | None, credentials: HTTPAuthorizationCredentials | None
+) -> Device:
+    token = credentials.credentials if credentials is not None else ""
+    if (
+        device is None
+        or not token.startswith(EDGE_TOKEN_PREFIX)
+        or len(token) != len(EDGE_TOKEN_PREFIX) + 43
+        or not compare_digest(device.edge_token_hash or "", digest_token(token))
+    ):
+        raise unauthorized("edge_authentication_required")
+    return device
+
+
 @dataclass(frozen=True)
 class AuthenticatedSession:
     account: Account
@@ -58,8 +79,8 @@ class AuthenticatedSession:
 
 def authenticate(
     request: Request,
-    credentials: Annotated[HTTPAuthorizationCredentials | None, Depends(bearer)],
-    cookie: Annotated[str | None, Depends(session_cookie)],
+    credentials: UserBearerCredentials,
+    cookie: SessionCookieCredentials,
     db: Db,
 ) -> AuthenticatedSession:
     via_cookie = "authorization" not in request.headers

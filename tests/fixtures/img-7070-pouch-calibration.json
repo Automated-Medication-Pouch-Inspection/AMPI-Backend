@@ -1,0 +1,21 @@
+{
+  "width": 270,
+  "height": 480,
+  "sample_fps": 10,
+  "motion_region": [68, 175, 140, 295],
+  "camera_region": [50, 70, 200, 140],
+  "marker_region": [30, 172, 160, 304],
+  "reference_marker": [49, 191, 68, 241],
+  "reference_seconds": 16.7,
+  "marker_gate_x": 73,
+  "marker_score": 0.54,
+  "capture_marker_score": 0.40,
+  "minimum_advance": 32,
+  "minimum_first_advance": 80,
+  "minimum_startup_advance": 20,
+  "quiet_seconds": 0.36,
+  "continuous_seconds": 1.2,
+  "restart_seconds": 3,
+  "count_offsets": [18, 15, 130, 86],
+  "recheck_count_offsets": [26, 8, 126, 72]
+}
