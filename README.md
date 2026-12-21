@@ -2,6 +2,14 @@
 
 FastAPI로 API 개발을 시작하기 위한 기본 프로젝트입니다. 서버 실행, 설정 관리, API 경로 분리, 응답 형식 정의, 기본 테스트를 포함합니다.
 
+## 데이터베이스와 배포
+
+V1 백엔드는 **FastAPI를 Vercel에 배포**하고, 계정·약국·검수 세션·포지별 결과·약사 판정 이력은 **PostgreSQL**에 저장합니다.
+
+- **Vercel 프로젝트**는 AMPI 백엔드 저장소 루트를 사용합니다. 현재 `app/main.py`가 내보내는 `app`은 Vercel이 지원하는 FastAPI 진입점입니다. `main`은 운영 배포, `develop` 및 작업 브랜치는 Preview 배포를 기준으로 합니다. 첫 배포는 `GET /api/v1/health`로 확인합니다. [Vercel의 FastAPI 배포 문서](https://vercel.com/docs/frameworks/backend/fastapi)
+- **PostgreSQL**은 Vercel과 연결한 외부 관리형 인스턴스를 사용합니다. 공급자는 배포 설정 단계에서 정합니다. Preview와 운영의 DB를 분리하고, Vercel 함수와 가까운 리전에 DB를 두며, 런타임은 공급자가 제공하는 풀링 연결 주소를 사용합니다. 연결 정보는 환경 변수로 관리합니다. [Vercel의 Marketplace 스토리지 문서](https://vercel.com/docs/marketplace-storage)
+- **검수 처리**는 Edge에서 촬영·마스킹하고, 전용 모델 추론은 Edge 또는 별도 추론 서비스에서 수행하도록 설계합니다. Vercel의 API는 검수 이벤트와 결과를 받습니다. GPT·Claude 보조 처리는 큐에 등록해 API 응답과 다음 포지 처리가 모델 호출을 기다리지 않도록 합니다. [Vercel의 백그라운드 작업 문서](https://vercel.com/docs/frameworks/backend/fastapi#run-background-and-scheduled-tasks) · [V1 검수 판독 설계](docs/inspection-inference-v1.md)
+
 ## 로컬에서 실행하기
 
 Python 3.12 이상이 필요합니다. 아래 명령은 macOS 터미널에서 실행하는 예시입니다. Python 3.13 등 다른 지원 버전을 사용한다면 첫 번째 명령의 `python3.12`를 해당 실행 명령으로 바꾸세요.
@@ -102,6 +110,43 @@ MEDILUX_CORS_ORIGINS='["http://localhost:3000","http://localhost:5173"]'
 위 CORS 예시는 두 출처만 허용하도록 기본 목록을 대체합니다. iOS 네이티브 앱의 `URLSession`에는 브라우저의 CORS 제한이 적용되지 않습니다.
 
 설정은 앱을 만들 때 읽으므로 `.env`를 바꾼 뒤에는 서버를 종료하고 다시 실행하세요. 같은 이름의 환경 변수가 터미널에 설정되어 있다면 `.env`보다 우선합니다. [FastAPI 공식 문서: 설정과 환경 변수](https://fastapi.tiangolo.com/advanced/settings/)
+
+## PostgreSQL 초기 설정
+
+`.env`에 `MEDILUX_DATABASE_URL`을 설정합니다. DB 공급자가 앱에 풀링 주소를 제공하면 앱은 해당 주소를 사용하고, 마이그레이션용 직접 연결 주소는 `MEDILUX_DATABASE_MIGRATION_URL`에 따로 설정할 수 있습니다. 상태 확인 API는 DB 설정 없이도 응답합니다.
+
+```bash
+python -m alembic upgrade head
+python -m app.bootstrap --email manager@example.com --name "테스트 관리자" \
+  --pharmacy "테스트 약국" --device "1호기"
+```
+
+초기화 명령은 비밀번호를 화면에 표시하지 않고 입력받아 약국, 관리약사 계정, 장비를 생성합니다. Preview에서 인증을 테스트할 때는 Preview DB에 마이그레이션과 초기화를 먼저 실행하고, Vercel 환경 변수로 해당 DB 연결 주소와 프론트 출처를 설정합니다.
+
+## 프론트 연동 순서
+
+프론트 화면별 작업 순서와 양쪽에서 맞춰야 할 요청·응답은 [V1 프론트·백엔드 연동 순서](docs/frontend-integration-v1.md)를 참고하세요.
+
+현재 백엔드의 모든 업무 경로에는 `/api/v1` 접두사가 붙습니다. [Swagger UI](http://127.0.0.1:8000/docs)에서는 `POST /api/v1/auth/login` 응답의 `access_token`을 **Authorize**에 입력합니다. 브라우저는 `POST /api/v1/auth/session`에서 `HttpOnly` 세션 쿠키를 발급받습니다. 쿠키 쓰기 요청에는 허용된 출처의 `Origin`이 필요합니다. 세션 만료 시간은 기본 8시간이고 `MEDILUX_SESSION_TTL_SECONDS`로 변경할 수 있습니다.
+
+| API | 프론트에서 확인할 동작 |
+| --- | --- |
+| `POST /auth/login` | Swagger와 직접 호출용입니다. `email`, `password`를 보내 Bearer 토큰을 받습니다. |
+| `POST /auth/session` | 브라우저에서 `email`, `password`를 보내고 세션 쿠키와 `user`, `pharmacies`, `pharmacy`를 받습니다. 소속이 한 곳이면 자동 선택합니다. |
+| `GET /auth/session` | 새로고침 후 로그인과 선택한 약국을 복원합니다. 세션이 없으면 `401`을 반환합니다. |
+| `PUT /auth/session/pharmacy` | `{ "pharmacyId": "…" }`를 보내 검수할 약국을 선택합니다. 소속이 아닌 약국은 `403`입니다. |
+| `GET /auth/me`, `POST /auth/logout` | 계정을 확인하거나 현재 토큰을 폐기합니다. |
+| `GET /pharmacies`, `GET /pharmacies/{pharmacy_id}/devices` | 접근 가능한 약국과 장비를 조회합니다. |
+| `POST /pharmacies/{pharmacy_id}/devices/{device_id}/inspection-sessions` | 클라이언트가 발급한 UUID를 `session_id`로 보내 새 처방을 시작합니다. 재전송에는 같은 ID를 사용합니다. |
+| `GET /pharmacies/{pharmacy_id}/inspection-sessions` | 약국의 세션 이력을 조회합니다. 선택한 장비만 보려면 `device_id`로 필터링합니다. |
+| `GET /pharmacies/{pharmacy_id}/inspection-sessions/{session_id}` | `pattern_status`로 학습 중·확정·미확정을 구분합니다. |
+| `POST /pharmacies/{pharmacy_id}/inspection-sessions/{session_id}/pouches` | 테스트 검출 결과로 `{"sequence_number": 1, "detected_count": 3}`을 보냅니다. 판독 불가는 `detected_count: null`입니다. |
+| `GET /pharmacies/{pharmacy_id}/inspection-sessions/{session_id}/pouches` | 세션의 포지별 결과를 실제 순번으로 조회합니다. |
+| `POST /pharmacies/{pharmacy_id}/inspection-sessions/{session_id}/close` | 검수를 종료합니다. 패턴을 찾지 못한 세션은 미확정으로 남습니다. |
+| `GET /pharmacies/{pharmacy_id}/pouches?unreviewed_only=true` | 약사 확인이 필요한 포지를 조회합니다. |
+| `GET·POST /pharmacies/{pharmacy_id}/pouches/{pouch_id}/reviews` | 판정 이력을 조회하거나 새 판정·조치 여부를 기록합니다. |
+
+현재 포지 이벤트는 테스트 연동용으로 약국 계정 인증을 거칩니다. 실제 Edge 연동 단계에서 장비 인증을 분리합니다. 요청·응답 필드와 판정 코드는 Swagger UI의 OpenAPI 명세에서 확인할 수 있습니다.
 
 ## 테스트와 코드 검사
 
