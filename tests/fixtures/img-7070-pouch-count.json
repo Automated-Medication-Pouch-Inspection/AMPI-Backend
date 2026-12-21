@@ -1,0 +1,99 @@
+{
+  "width": 1920,
+  "height": 1080,
+  "pouches": [
+    {"number": 1, "visible_count": 3, "frames": [
+      {"at_seconds": 11.855, "crop": [961, 415, 1204, 709]},
+      {"at_seconds": 12.252, "crop": [961, 415, 1204, 709]}
+    ]},
+    {"number": 2, "visible_count": 3, "frames": [
+      {"at_seconds": 14.25, "crop": [990, 373, 1225, 697]},
+      {"at_seconds": 14.35, "crop": [990, 390, 1225, 709]}
+    ]},
+    {"number": 3, "visible_count": 3, "frames": [
+      {"at_seconds": 15.557, "crop": [948, 382, 1242, 680]},
+      {"at_seconds": 15.95, "crop": [948, 382, 1242, 680]}
+    ]},
+    {"number": 4, "visible_count": 3, "frames": [
+      {"at_seconds": 17.758, "crop": [961, 411, 1230, 722]},
+      {"at_seconds": 18.092, "crop": [961, 411, 1230, 722]}
+    ]},
+    {"number": 5, "visible_count": 3, "frames": [
+      {"at_seconds": 19.66, "crop": [1007, 357, 1238, 730]},
+      {"at_seconds": 20.061, "crop": [1007, 357, 1238, 730]}
+    ]},
+    {"number": 6, "visible_count": 3, "frames": [
+      {"at_seconds": 21.26, "crop": [994, 445, 1259, 793]},
+      {"at_seconds": 21.661, "crop": [994, 445, 1259, 793]}
+    ]},
+    {"number": 7, "visible_count": 3, "frames": [
+      {"at_seconds": 23.562, "crop": [1011, 226, 1251, 600]},
+      {"at_seconds": 24.062, "crop": [1011, 226, 1251, 600]}
+    ]},
+    {"number": 8, "visible_count": 3, "frames": [
+      {"at_seconds": 25.562, "crop": [994, 273, 1217, 609]},
+      {"at_seconds": 25.796, "crop": [994, 277, 1217, 613]}
+    ]},
+    {"number": 9, "visible_count": 3, "frames": [
+      {"at_seconds": 27.363, "crop": [1036, 306, 1288, 940]},
+      {"at_seconds": 27.664, "crop": [1036, 306, 1288, 940]}
+    ]},
+    {"number": 10, "visible_count": 2, "frames": [
+      {"at_seconds": 28.763, "crop": [1028, 348, 1259, 688]},
+      {"at_seconds": 29.247, "crop": [1028, 348, 1259, 688]}
+    ]},
+    {"number": 11, "visible_count": 3, "frames": [
+      {"at_seconds": 30.965, "crop": [1041, 331, 1251, 625]},
+      {"at_seconds": 31.448, "crop": [1041, 331, 1251, 625]}
+    ]},
+    {"number": 12, "visible_count": 3, "frames": [
+      {"at_seconds": 33.165, "crop": [1083, 277, 1326, 659]},
+      {"at_seconds": 33.232, "crop": [1083, 214, 1326, 596]}
+    ]},
+    {"number": 13, "visible_count": 3, "frames": [
+      {"at_seconds": 33.79, "crop": [1083, 378, 1297, 722]},
+      {"at_seconds": 33.85, "crop": [1070, 285, 1301, 693]}
+    ]},
+    {"number": 14, "visible_count": 3, "frames": [
+      {"at_seconds": 34.43, "crop": [1011, 499, 1284, 802]},
+      {"at_seconds": 34.6, "crop": [1083, 298, 1305, 638]}
+    ]},
+    {"number": 15, "visible_count": 3, "frames": [
+      {"at_seconds": 42.055, "crop": [1154, 382, 1368, 663]},
+      {"at_seconds": 42.355, "crop": [1154, 373, 1368, 655]}
+    ]},
+    {"number": 16, "visible_count": 3, "frames": [
+      {"at_seconds": 44.257, "crop": [1062, 323, 1368, 638]},
+      {"at_seconds": 44.355, "crop": [1062, 323, 1368, 638]}
+    ]},
+    {"number": 17, "visible_count": 3, "frames": [
+      {"at_seconds": 46.45, "crop": [1112, 403, 1318, 772]},
+      {"at_seconds": 46.65, "crop": [1120, 495, 1305, 760]}
+    ]},
+    {"number": 18, "visible_count": 3, "frames": [
+      {"at_seconds": 47.99, "crop": [1104, 348, 1314, 613]},
+      {"at_seconds": 48.34, "crop": [1112, 331, 1284, 592]}
+    ]},
+    {"number": 19, "visible_count": 3, "frames": [
+      {"at_seconds": 50.258, "crop": [1057, 424, 1255, 638]},
+      {"at_seconds": 50.541, "crop": [1057, 420, 1255, 634]}
+    ]},
+    {"number": 20, "visible_count": 3, "frames": [
+      {"at_seconds": 52.16, "crop": [1083, 319, 1288, 600]},
+      {"at_seconds": 52.493, "crop": [1083, 319, 1288, 600]}
+    ]},
+    {"number": 21, "visible_count": 3, "frames": [
+      {"at_seconds": 53.86, "crop": [1112, 331, 1297, 688]},
+      {"at_seconds": 54.16, "crop": [1112, 331, 1297, 688]}
+    ]},
+    {"number": 22, "visible_count": 3, "frames": [
+      {"at_seconds": 56.086, "crop": [1040, 390, 1278, 650]},
+      {"at_seconds": 56.563, "crop": [1078, 310, 1309, 646]}
+    ]},
+    {"number": 23, "visible_count": 3, "frames": [
+      {"at_seconds": 58.416, "crop": [1091, 424, 1247, 672], "clockwise_rotation": 90},
+      {"at_seconds": 58.501, "crop": [1091, 424, 1247, 672], "clockwise_rotation": 90},
+      {"at_seconds": 58.601, "crop": [1091, 424, 1247, 672], "clockwise_rotation": 90}
+    ]}
+  ]
+}
