@@ -9,12 +9,18 @@ description = "FastAPI foundation for MEDILUX"
 readme = "README.md"
 requires-python = ">=3.12"
 dependencies = [
+    "alembic>=1.14,<2",
+    "email-validator>=2.2,<3",
     "fastapi==0.165.0",
+    "psycopg[binary]>=3.2,<4",
+    "pwdlib[argon2]>=0.2,<1",
+    "sqlalchemy>=2.0,<2.1",
     "uvicorn[standard]==0.54.0",
     "pydantic-settings==2.16.3",
 ]
 
 [project.optional-dependencies]
+video = ["av>=15,<17", "pillow>=11,<13"]
 dev = [
     "httpx2>=2.0,<3.0",
     "pytest==9.2.0",
